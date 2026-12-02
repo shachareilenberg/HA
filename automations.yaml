@@ -278,7 +278,7 @@
   - target:
       entity_id: number.mqlkht_dvd_countdown
     data:
-      value: '90'
+      value: '120'
     action: number.set_value
   mode: single
 - id: '1769693536365'
