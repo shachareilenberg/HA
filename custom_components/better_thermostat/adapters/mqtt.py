@@ -1,173 +1,155 @@
+"""MQTT adapter for TRV devices.
+
+This module implements MQTT-specific behaviour for TRV devices used by
+the Better Thermostat integration.
+"""
+
+from __future__ import annotations
+
 import asyncio
 import logging
+from typing import Final
 
-from homeassistant.components.number.const import SERVICE_SET_VALUE
-
-from ..utils.helpers import find_local_calibration_entity, find_valve_entity
+from ..utils.helpers import device_released
+from .base import AdapterCapabilities
 from .generic import (
+    discover_calibration_entity,
+    get_calibration_offset,
+    get_calibration_offset_step,
+    get_max_calibration_offset,
+    get_min_calibration_offset,
+    set_calibration_offset,
     set_hvac_mode as generic_set_hvac_mode,
-    set_temperature as generic_set_temperature,
+    set_temperature,
 )
-from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
+from .types import AdapterHost
+from .valve_entity import (
+    discover_valve_entity,
+    find_entity_channels as get_info,
+    write_valve_percent,
+)
+
+__all__ = (
+    "CAPABILITIES",
+    "get_calibration_offset",
+    "get_info",
+    "get_max_calibration_offset",
+    "get_min_calibration_offset",
+    "get_calibration_offset_step",
+    "init",
+    "set_hvac_mode",
+    "set_calibration_offset",
+    "set_temperature",
+    "set_valve",
+)
 
 _LOGGER = logging.getLogger(__name__)
 
+# Zigbee2MQTT: offset and valve position via discovered number entities.
+CAPABILITIES = AdapterCapabilities(
+    offset_write=True, valve_write=True, restores_mode_after_offset=True
+)
 
-async def get_info(self, entity_id):
-    """Get info from TRV."""
-    support_offset = False
-    support_valve = False
-    offset = await find_local_calibration_entity(self, entity_id)
-    if offset is not None:
-        support_offset = True
-    valve = await find_valve_entity(self, entity_id)
-    if valve is not None:
-        support_valve = True
-    return {"support_offset": support_offset, "support_valve": support_valve}
+# The preset a device offers for "the setpoint is whatever was written to me",
+# tried in order. Home Assistant's MQTT climate entity inserts ``none`` into
+# ``preset_modes`` itself and rejects a discovery config that lists it, so
+# every device reached through this adapter offers ``none`` and none of them
+# implements it: publishing it leaves the device on its schedule and the
+# broker rejects the command.
+MANUAL_PRESET_PREFERENCE: Final = ("manual",)
 
 
-async def init(self, entity_id):
-    if (
-        self.real_trvs[entity_id]["local_temperature_calibration_entity"] is None
-        and self.real_trvs[entity_id]["calibration"] != 1
+def manual_preset(preset_modes: object) -> str | None:
+    """Return the preset that hands the setpoint to BT, or ``None``.
+
+    Parameters
+    ----------
+    preset_modes : object
+        The presets the device reports, as read from its state attributes.
+        Anything that is not a sequence of presets means the device names
+        none, which is the same answer as a sequence holding nothing usable.
+
+    Returns
+    -------
+    str | None
+        The device's own spelling of the first preset in
+        ``MANUAL_PRESET_PREFERENCE`` it offers, or ``None`` when it offers
+        no preset that hands the setpoint over.
+    """
+    if isinstance(preset_modes, str) or not isinstance(
+        preset_modes, (list, tuple, set)
     ):
-        self.real_trvs[entity_id]["local_temperature_calibration_entity"] = (
-            await find_local_calibration_entity(self, entity_id)
-        )
+        return None
+    offered = {str(mode).casefold(): str(mode) for mode in preset_modes}
+    for candidate in MANUAL_PRESET_PREFERENCE:
+        if candidate in offered:
+            return offered[candidate]
+    return None
+
+
+async def init(self: AdapterHost, entity_id: str) -> None:
+    """Initialize the MQTT adapter for a TRV entity.
+
+    Adopts the valve position entity and the local calibration entity,
+    and takes the TRV off its own schedule.
+    """
+    await discover_valve_entity(self, entity_id)
+
+    trv = self.real_trvs[entity_id]
+    # Read before the lookup below fills the entity in, so it describes the
+    # record as startup built it: no calibration entity yet, and the
+    # calibration type the configuration named. Only a configuration naming
+    # none leaves that type at None, so the reset reaches every configured TRV,
+    # whichever way that TRV is calibrated.
+    resets_preset = (
+        trv.local_temperature_calibration_entity is None and trv.calibration is not None
+    )
+
+    await discover_calibration_entity(self, entity_id)
+
+    # The discovery can wait for a while, and the device can be released
+    # meanwhile; the preset is not sent to it then.
+    if not resets_preset or device_released(self, entity_id):
+        return
+
+    state = self.hass.states.get(entity_id)
+    attributes = state.attributes if state is not None else {}
+    _preset_modes = attributes.get("preset_modes")
+    # BT owns the setpoint, so a device running its own schedule has to be
+    # taken off it. The device's manual preset is what does that, and it is
+    # the only value here the device is known to accept.
+    _manual = manual_preset(_preset_modes)
+    if _manual is None:
         _LOGGER.debug(
-            "better_thermostat %s: uses local calibration entity %s",
+            "better_thermostat %s: TRV %s offers no manual preset among %s, "
+            "leaving its preset alone",
             self.device_name,
-            self.real_trvs[entity_id]["local_temperature_calibration_entity"],
+            entity_id,
+            _preset_modes,
         )
-        # Wait for the entity to be available
-        _ready = True
-        while _ready:
-            if self.hass.states.get(
-                self.real_trvs[entity_id]["local_temperature_calibration_entity"]
-            ).state in (STATE_UNAVAILABLE, STATE_UNKNOWN, None):
-                _LOGGER.info(
-                    "better_thermostat %s: waiting for TRV/climate entity with id '%s' to become fully available...",
-                    self.device_name,
-                    self.real_trvs[entity_id]["local_temperature_calibration_entity"],
-                )
-                await asyncio.sleep(5)
-                continue
-            _ready = False
-            return
-
-        _has_preset = self.hass.states.get(entity_id).attributes.get(
-            "preset_modes", None
+    elif attributes.get("preset_mode") == _manual:
+        _LOGGER.debug(
+            "better_thermostat %s: TRV %s already runs preset '%s'",
+            self.device_name,
+            entity_id,
+            _manual,
         )
-        if _has_preset is not None:
-            await self.hass.services.async_call(
-                "climate",
-                "set_preset_mode",
-                {"entity_id": entity_id, "preset_mode": "manual"},
-                blocking=True,
-                context=self.context,
-            )
+    else:
+        await self.hass.services.async_call(
+            "climate",
+            "set_preset_mode",
+            {"entity_id": entity_id, "preset_mode": _manual},
+            blocking=True,
+            context=self.context,
+        )
 
 
-async def set_temperature(self, entity_id, temperature):
-    """Set new target temperature."""
-    return await generic_set_temperature(self, entity_id, temperature)
-
-
-async def set_hvac_mode(self, entity_id, hvac_mode):
+async def set_hvac_mode(self: AdapterHost, entity_id: str, hvac_mode: str) -> None:
     """Set new target hvac mode."""
     await generic_set_hvac_mode(self, entity_id, hvac_mode)
     await asyncio.sleep(3)
 
 
-async def get_current_offset(self, entity_id):
-    """Get current offset."""
-    return float(
-        str(
-            self.hass.states.get(
-                self.real_trvs[entity_id]["local_temperature_calibration_entity"]
-            ).state
-        )
-    )
-
-
-async def get_offset_step(self, entity_id):
-    """Get offset step."""
-    return float(
-        str(
-            self.hass.states.get(
-                self.real_trvs[entity_id]["local_temperature_calibration_entity"]
-            ).attributes.get("step", 1)
-        )
-    )
-
-
-async def get_min_offset(self, entity_id):
-    """Get min offset."""
-    return float(
-        str(
-            self.hass.states.get(
-                self.real_trvs[entity_id]["local_temperature_calibration_entity"]
-            ).attributes.get("min", -10)
-        )
-    )
-
-
-async def get_max_offset(self, entity_id):
-    """Get max offset."""
-    return float(
-        str(
-            self.hass.states.get(
-                self.real_trvs[entity_id]["local_temperature_calibration_entity"]
-            ).attributes.get("max", 10)
-        )
-    )
-
-
-async def set_offset(self, entity_id, offset):
-    """Set new target offset."""
-    max_calibration = await get_max_offset(self, entity_id)
-    min_calibration = await get_min_offset(self, entity_id)
-
-    if offset >= max_calibration:
-        offset = max_calibration
-    if offset <= min_calibration:
-        offset = min_calibration
-
-    await self.hass.services.async_call(
-        "number",
-        SERVICE_SET_VALUE,
-        {
-            "entity_id": self.real_trvs[entity_id][
-                "local_temperature_calibration_entity"
-            ],
-            "value": offset,
-        },
-        blocking=True,
-        context=self.context,
-    )
-    self.real_trvs[entity_id]["last_calibration"] = offset
-    if (
-        self.real_trvs[entity_id]["last_hvac_mode"] is not None
-        and self.real_trvs[entity_id]["last_hvac_mode"] != "off"
-    ):
-        await asyncio.sleep(3)
-        return await generic_set_hvac_mode(
-            self, entity_id, self.real_trvs[entity_id]["last_hvac_mode"]
-        )
-
-
-async def set_valve(self, entity_id, valve):
+async def set_valve(self: AdapterHost, entity_id: str, valve: float) -> None:
     """Set new target valve."""
-    _LOGGER.debug(
-        f"better_thermostat {self.device_name}: TO TRV {entity_id} set_valve: {valve}"
-    )
-    await self.hass.services.async_call(
-        "number",
-        SERVICE_SET_VALUE,
-        {
-            "entity_id": self.real_trvs[entity_id]["valve_position_entity"],
-            "value": valve,
-        },
-        blocking=True,
-        context=self.context,
-    )
+    await write_valve_percent(self, entity_id, valve)

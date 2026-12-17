@@ -6,6 +6,7 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from typing import Any
 
 from homeassistant.components.sensor import (
     SensorDeviceClass,
@@ -21,14 +22,16 @@ from homeassistant.helpers.typing import StateType
 from iec_api.models.invoice import Invoice
 from iec_api.models.remote_reading import PeriodConsumption
 
-from .commons import TIMEZONE, IecEntityType, find_reading_by_date, localize_datetime
+from .bill import _parse_invoice_last_date
+from .commons import TIMEZONE, IecEntityType, find_reading_by_date
 from .const import (
     ACCESS_TOKEN_EXPIRATION_TIME,
     ACCESS_TOKEN_ISSUED_AT,
     ATTRIBUTES_DICT_NAME,
+    BACKSTREAM_METERS_DICT_NAME,
+    BACKSTREAM_TOTALS_DICT_NAME,
     CONTRACT_DICT_NAME,
     DAILY_READINGS_DICT_NAME,
-    DOMAIN,
     EMPTY_INVOICE,
     EMPTY_REMOTE_READING,
     EST_BILL_CONSUMPTION_PRICE_ATTR_NAME,
@@ -50,7 +53,7 @@ from .const import (
     TOTAL_EST_BILL_ATTR_NAME,
 )
 from .coordinator import IecApiCoordinator
-from .iec_entity import IecEntity
+from .iec_entity import IecEntity, async_add_entities_when_ready
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -59,9 +62,10 @@ _LOGGER = logging.getLogger(__name__)
 class IecEntityDescriptionMixin:
     """Mixin values for required keys."""
 
-    value_fn: Callable[[dict | tuple], str | float | date] | None = None
+    value_fn: Callable[[dict[Any, Any]], str | float | date | None] | None = None
     custom_attrs_fn: (
-        Callable[[dict | tuple], dict[str, str | int | float | date]] | None
+        Callable[[dict[Any, Any] | None], dict[str, str | int | float | date] | None]
+        | None
     ) = None
 
 
@@ -119,9 +123,28 @@ def _get_reading_by_date(
 
     except StopIteration:
         _LOGGER.info(
-            f"Couldn't find daily reading for date: {desired_date.strftime('%Y-%m-%d')}"
+            "Couldn't find daily reading for date: %s",
+            desired_date.strftime("%Y-%m-%d"),
         )
         return EMPTY_REMOTE_READING
+
+
+def _is_backstream_meter(data: dict[Any, Any]) -> bool:
+    meter_id = data[ATTRIBUTES_DICT_NAME][METER_ID_ATTR_NAME]
+    return bool(
+        data.get(BACKSTREAM_METERS_DICT_NAME)
+        and data[BACKSTREAM_METERS_DICT_NAME].get(meter_id)
+    )
+
+
+def _get_backstream_total(data: dict[Any, Any], key: str) -> float | None:
+    if not _is_backstream_meter(data):
+        return None
+
+    meter_id = data[ATTRIBUTES_DICT_NAME][METER_ID_ATTR_NAME]
+    backstream_totals = data.get(BACKSTREAM_TOTALS_DICT_NAME, {}).get(meter_id, {})
+    value = backstream_totals.get(key)
+    return float(value) if value is not None else None
 
 
 DIAGNOSTICS_SENSORS: tuple[IecEntityDescription, ...] = (
@@ -129,16 +152,22 @@ DIAGNOSTICS_SENSORS: tuple[IecEntityDescription, ...] = (
         key="access_token_expiry_time",
         device_class=SensorDeviceClass.TIMESTAMP,
         entity_category=EntityCategory.DIAGNOSTIC,
-        value_fn=lambda data: datetime.fromtimestamp(
-            data[ACCESS_TOKEN_EXPIRATION_TIME], tz=TIMEZONE
+        value_fn=lambda data: (
+            datetime.fromtimestamp(
+                data.get(ACCESS_TOKEN_EXPIRATION_TIME, 0), tz=TIMEZONE
+            )
+            if isinstance(data, dict)
+            else None
         ),
     ),
     IecEntityDescription(
         key="access_token_issued_at",
         device_class=SensorDeviceClass.TIMESTAMP,
         entity_category=EntityCategory.DIAGNOSTIC,
-        value_fn=lambda data: datetime.fromtimestamp(
-            data[ACCESS_TOKEN_ISSUED_AT], tz=TIMEZONE
+        value_fn=lambda data: (
+            datetime.fromtimestamp(data.get(ACCESS_TOKEN_ISSUED_AT, 0), tz=TIMEZONE)
+            if isinstance(data, dict)
+            else None
         ),
     ),
 )
@@ -171,7 +200,7 @@ SMART_ELEC_SENSORS: tuple[IecEntityDescription, ...] = (
         # The API doesn't provide future *cost* so we can try to estimate it by the previous consumption
         value_fn=lambda data: (
             (data[ESTIMATED_BILL_DICT_NAME][TOTAL_EST_BILL_ATTR_NAME])
-            if data[ESTIMATED_BILL_DICT_NAME]
+            if data and data.get(ESTIMATED_BILL_DICT_NAME)
             else 0
         ),
         custom_attrs_fn=lambda data: (
@@ -192,7 +221,7 @@ SMART_ELEC_SENSORS: tuple[IecEntityDescription, ...] = (
                     EST_BILL_TOTAL_KVA_PRICE_ATTR_NAME
                 ],
             }
-            if data[ESTIMATED_BILL_DICT_NAME]
+            if data and data.get(ESTIMATED_BILL_DICT_NAME)
             else None
         ),
     ),
@@ -207,7 +236,7 @@ SMART_ELEC_SENSORS: tuple[IecEntityDescription, ...] = (
                 data[DAILY_READINGS_DICT_NAME][
                     data[ATTRIBUTES_DICT_NAME][METER_ID_ATTR_NAME]
                 ],
-                localize_datetime(datetime.now()),
+                datetime.now(TIMEZONE),
             ).consumption
             if (
                 data[DAILY_READINGS_DICT_NAME]
@@ -228,7 +257,7 @@ SMART_ELEC_SENSORS: tuple[IecEntityDescription, ...] = (
                     data[DAILY_READINGS_DICT_NAME][
                         data[ATTRIBUTES_DICT_NAME][METER_ID_ATTR_NAME]
                     ],
-                    localize_datetime(datetime.now()) - timedelta(days=1),
+                    datetime.now(TIMEZONE) - timedelta(days=1),
                 ).consumption
             )
             if (data[DAILY_READINGS_DICT_NAME])
@@ -249,8 +278,7 @@ SMART_ELEC_SENSORS: tuple[IecEntityDescription, ...] = (
                         for reading in data[DAILY_READINGS_DICT_NAME][
                             data[ATTRIBUTES_DICT_NAME][METER_ID_ATTR_NAME]
                         ]
-                        if reading.interval.month
-                        == localize_datetime(datetime.now()).month
+                        if reading.interval.month == datetime.now(TIMEZONE).month
                     ]
                 )
             )
@@ -287,6 +315,67 @@ SMART_ELEC_SENSORS: tuple[IecEntityDescription, ...] = (
                 else None
             )
         ),
+    ),
+    IecMeterEntityDescription(
+        key="elec_consumption_since_last_invoice",
+        device_class=SensorDeviceClass.ENERGY,
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        state_class=SensorStateClass.TOTAL,
+        suggested_display_precision=3,
+        value_fn=lambda data: (
+            data[FUTURE_CONSUMPTIONS_DICT_NAME][
+                data[ATTRIBUTES_DICT_NAME][METER_ID_ATTR_NAME]
+            ].future_consumption
+            if (
+                data[FUTURE_CONSUMPTIONS_DICT_NAME]
+                and data[FUTURE_CONSUMPTIONS_DICT_NAME].get(
+                    data[ATTRIBUTES_DICT_NAME][METER_ID_ATTR_NAME]
+                )
+                and data[FUTURE_CONSUMPTIONS_DICT_NAME][
+                    data[ATTRIBUTES_DICT_NAME][METER_ID_ATTR_NAME]
+                ].future_consumption
+                is not None
+            )
+            else None
+        ),
+    ),
+)
+
+BACKSTREAM_ELEC_SENSORS: tuple[IecEntityDescription, ...] = (
+    IecMeterEntityDescription(
+        key="elec_backstream_since_last_invoice",
+        device_class=SensorDeviceClass.ENERGY,
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        state_class=SensorStateClass.TOTAL,
+        suggested_display_precision=3,
+        value_fn=lambda data: _get_backstream_total(
+            data,
+            "total_back_stream_for_period",
+        ),
+    ),
+    IecMeterEntityDescription(
+        key="elec_today_backstream",
+        device_class=SensorDeviceClass.ENERGY,
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        suggested_display_precision=3,
+        value_fn=lambda data: (
+            _get_reading_by_date(
+                data[DAILY_READINGS_DICT_NAME][
+                    data[ATTRIBUTES_DICT_NAME][METER_ID_ATTR_NAME]
+                ],
+                datetime.now(TIMEZONE),
+            ).back_stream
+            if _is_backstream_meter(data)
+            else None
+        ),
+    ),
+    IecMeterEntityDescription(
+        key="elec_latest_backstream_meter_reading",
+        device_class=SensorDeviceClass.ENERGY,
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        state_class=SensorStateClass.TOTAL_INCREASING,
+        suggested_display_precision=3,
+        value_fn=lambda data: _get_backstream_total(data, "total_export"),
     ),
 )
 
@@ -343,7 +432,10 @@ ELEC_SENSORS: tuple[IecEntityDescription, ...] = (
         device_class=SensorDeviceClass.DATE,
         value_fn=lambda data: (
             data[INVOICE_DICT_NAME].to_date.date()
-            if (data[INVOICE_DICT_NAME] != EMPTY_INVOICE)
+            if (
+                data[INVOICE_DICT_NAME] != EMPTY_INVOICE
+                and data[INVOICE_DICT_NAME].to_date is not None
+            )
             else None
         ),
     ),
@@ -351,7 +443,7 @@ ELEC_SENSORS: tuple[IecEntityDescription, ...] = (
         key="iec_bill_last_payment_date",
         device_class=SensorDeviceClass.DATE,
         value_fn=lambda data: (
-            data[INVOICE_DICT_NAME].last_date
+            _parse_invoice_last_date(data[INVOICE_DICT_NAME].last_date)
             if (data[INVOICE_DICT_NAME] != EMPTY_INVOICE)
             else None
         ),
@@ -389,7 +481,14 @@ async def async_setup_entry(
 ) -> None:
     """Set up the IEC sensor."""
 
-    coordinator: IecApiCoordinator = hass.data[DOMAIN][entry.entry_id]
+    coordinator: IecApiCoordinator = entry.runtime_data
+    async_add_entities_when_ready(
+        entry, coordinator, async_add_entities, _build_sensors
+    )
+
+
+def _build_sensors(coordinator: IecApiCoordinator) -> list[SensorEntity]:
+    """Build the sensor entities from the coordinator data."""
     entities: list[SensorEntity] = []
 
     is_multi_contract = (
@@ -426,12 +525,17 @@ async def async_setup_entry(
                 )
         else:
             if coordinator.data[contract_key][CONTRACT_DICT_NAME].smart_meter:
-                sensors_desc: tuple[IecEntityDescription, ...] = (
-                    ELEC_SENSORS + SMART_ELEC_SENSORS
+                contract_data = coordinator.data[contract_key]
+                meter_id = contract_data[ATTRIBUTES_DICT_NAME].get(METER_ID_ATTR_NAME)
+                has_backstream_meter = bool(
+                    meter_id
+                    and contract_data.get(BACKSTREAM_METERS_DICT_NAME, {}).get(meter_id)
                 )
+                sensors_desc = ELEC_SENSORS + SMART_ELEC_SENSORS
+                if has_backstream_meter:
+                    sensors_desc += BACKSTREAM_ELEC_SENSORS
             else:
-                sensors_desc: tuple[IecEntityDescription, ...] = ELEC_SENSORS
-            # sensors_desc: tuple[IecEntityDescription, ...] = ELEC_SENSORS
+                sensors_desc = ELEC_SENSORS
 
             contract_id = coordinator.data[contract_key][CONTRACT_DICT_NAME].contract_id
             for sensor_desc in sensors_desc:
@@ -445,7 +549,7 @@ async def async_setup_entry(
                     )
                 )
 
-    async_add_entities(entities)
+    return entities
 
 
 class IecSensor(IecEntity, SensorEntity):
@@ -474,7 +578,7 @@ class IecSensor(IecEntity, SensorEntity):
         self._attr_translation_key = f"{description.key}"
         self._attr_translation_placeholders = {"multi_contract": f"of {contract_id}"}
 
-        attributes = {"contract_id": contract_id}
+        attributes: dict[str, Any] = {"contract_id": contract_id}
 
         if attributes_to_add:
             attributes.update(attributes_to_add)
@@ -487,7 +591,7 @@ class IecSensor(IecEntity, SensorEntity):
                 attributes.update(custom_attr)
 
         if is_multi_contract:
-            attributes["is_multi_contract"] = is_multi_contract
+            attributes["is_multi_contract"] = True
             self._attr_translation_placeholders = {
                 "multi_contract": f" of {contract_id}"
             }
@@ -497,16 +601,24 @@ class IecSensor(IecEntity, SensorEntity):
         self._attr_extra_state_attributes = attributes
 
     @property
-    def native_value(self) -> StateType:
+    def native_value(self) -> StateType | date | datetime:
         """Return the state."""
-        if self.coordinator.data is not None:
+        if self.coordinator.data is not None and self.entity_description.value_fn:
+            value: str | float | date | datetime | None
             if self.contract_id in (STATICS_DICT_NAME, JWT_DICT_NAME):
-                return self.entity_description.value_fn(
-                    self.coordinator.data.get(self.contract_id, self.meter_id)
+                data = self.coordinator.data.get(self.contract_id)
+                value = (
+                    self.entity_description.value_fn(data) if data is not None else None
+                )
+            else:
+                # Trim leading 0000 if needed and align with coordinator keys
+                data = self.coordinator.data.get(str(int(self.contract_id)))
+                value = (
+                    self.entity_description.value_fn(data) if data is not None else None
                 )
 
-            # Trim leading 0000 if needed and align with coordinator keys
-            return self.entity_description.value_fn(
-                self.coordinator.data.get(str(int(self.contract_id)))
-            )
+            # Keep datetime objects for TIMESTAMP device class, convert only plain date objects
+            if isinstance(value, (datetime, date)):
+                return value
+            return value
         return None

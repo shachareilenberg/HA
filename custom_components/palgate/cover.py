@@ -9,9 +9,8 @@ from homeassistant.components.cover import (
 )
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import CONF_DEVICE_ID, CONF_TOKEN
+from homeassistant.const import CONF_DEVICE_ID
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.exceptions import ServiceValidationError
@@ -35,7 +34,7 @@ async def async_setup_entry(
     COVERS: tuple[CoverEntityDescription, ...] = (
         CoverEntityDescription(
             key=device_id,
-            name=device_id,
+            name=None,
             icon="mdi:boom-gate-outline",
             device_class=CoverDeviceClass.GARAGE,
         ),
@@ -44,18 +43,25 @@ async def async_setup_entry(
     api = hass.data[PALGATE_DOMAIN][entry.entry_id][DATA_API]
         
     async_add_entities(
-        PalgateCover(api, description, device_id) for description in COVERS
+        PalgateCover(
+            api, description, device_id,
+            entry.data.get(CONF_GATE_NAME, device_id),
+        )
+        for description in COVERS
     )
 
 
 class PalgateCover(CoverEntity):
     """Define a Palgate entity."""
 
+    _attr_has_entity_name = True
+
     def __init__(
         self,
         api: PalgateApiClient,
         description: CoverEntityDescription,
         device_id: str,
+        gate_name: str,
     ) -> None:
         """Initialize."""
 
@@ -65,7 +71,7 @@ class PalgateCover(CoverEntity):
         self._attr_unique_id = f"{description.key}"
         self._attr_device_info = DeviceInfo(
             identifiers={(PALGATE_DOMAIN, device_id)},
-            name=device_id,
+            name=gate_name,
             manufacturer="Palgate",
             model="Gate Controller",
         )
@@ -79,6 +85,8 @@ class PalgateCover(CoverEntity):
         self._name1: str | None = None
         self._customname1: str | None = None
         self._customname2: str | None = None
+        self._name: str | None = None
+        self._custom_name: str | None = None
 
     @property
     def is_opening(self) -> Optional[bool]:
@@ -107,6 +115,9 @@ class PalgateCover(CoverEntity):
             "name1":           self._name1,
             "customname1":     self._customname1,
             "customname2":     self._customname2,
+            "output":          self.api.output_num,
+            "name":            self._name,
+            "custom_name":     self._custom_name,
         }
 
     async def async_added_to_hass(self) -> None:
@@ -122,6 +133,8 @@ class PalgateCover(CoverEntity):
             self._name1           = device.get("name1")
             self._customname1     = device.get("customName1")
             self._customname2     = device.get("customName2")
+            self._name            = device.get(f"name{self.api.output_num}")
+            self._custom_name     = device.get(f"customName{self.api.output_num}")
             self.async_write_ha_state()
         except Exception as exc:
             _LOGGER.warning("Failed to fetch device info: %s", exc)
@@ -143,3 +156,5 @@ class PalgateCover(CoverEntity):
         except Exception as exc:
             _LOGGER.warning("Gate operation failed. %s", exc)
             raise ServiceValidationError(str(exc)) from exc
+
+    async_close_cover = async_stop_cover   # Cover "close" behaves like "stop"

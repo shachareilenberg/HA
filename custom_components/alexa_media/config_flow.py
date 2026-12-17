@@ -15,6 +15,7 @@ from functools import reduce
 import html as html_lib
 import logging
 from typing import Any, Optional
+from urllib.parse import urlparse
 
 from aiohttp import ClientConnectionError, ClientSession, InvalidURL, web, web_response
 from aiohttp.web_exceptions import HTTPBadRequest
@@ -42,6 +43,7 @@ from homeassistant.const import (
 from homeassistant.core import callback
 from homeassistant.data_entry_flow import FlowResult, UnknownFlow
 from homeassistant.exceptions import Unauthorized
+from homeassistant.helpers.httpx_client import create_async_httpx_client
 from homeassistant.helpers.network import NoURLAvailableError, get_url
 from homeassistant.util import slugify
 import httpx
@@ -49,6 +51,7 @@ import voluptuous as vol
 from yarl import URL
 
 from .const import (
+    AMAZON_DOMAINS,
     AUTH_CALLBACK_NAME,
     AUTH_CALLBACK_PATH,
     AUTH_PROXY_NAME,
@@ -57,25 +60,29 @@ from .const import (
     CONF_EXCLUDE_DEVICES,
     CONF_EXTENDED_ENTITY_DISCOVERY,
     CONF_HASS_URL,
+    CONF_INCLUDE_ALEXA_LISTS,
     CONF_INCLUDE_DEVICES,
     CONF_OAUTH,
     CONF_OTPSECRET,
+    CONF_OTPSECRET_REMOVE,
     CONF_PROXY_WARNING,
     CONF_PUBLIC_URL,
     CONF_QUEUE_DELAY,
     CONF_SECURITYCODE,
     CONF_TOTP_REGISTER,
+    CONF_USE_REPORTED_DOMAIN,
+    CONFIG_ENTRY_OPTION_KEYS,
     DATA_ALEXAMEDIA,
     DEFAULT_DEBUG,
     DEFAULT_EXTENDED_ENTITY_DISCOVERY,
     DEFAULT_HASS_URL,
+    DEFAULT_INCLUDE_ALEXA_LISTS,
     DEFAULT_PUBLIC_URL,
     DEFAULT_QUEUE_DELAY,
-    DEFAULT_SCAN_INTERVAL,
     DOMAIN,
     ISSUE_URL,
 )
-from .helpers import calculate_uuid
+from .helpers import calculate_uuid, config_entry_option, get_account_or_none
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -104,9 +111,88 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
 
     VERSION = CONFIG_VERSION
 
-    CONNECTION_CLASS = config_entries.CONN_CLASS_CLOUD_POLL
     proxy: AlexaProxy = None
-    proxy_view: "AlexaMediaAuthorizationProxyView" = None
+
+    def _get_default_amazon_domain(self) -> str:
+        """Return the Amazon domain appropriate for the HA country."""
+        return AMAZON_DOMAINS.get(
+            self.hass.config.country,
+            "amazon.com",
+        )
+
+    async def _drop_changed_login(self) -> None:
+        """Drop a selected login when the submitted email no longer matches."""
+        if self.login is None:
+            return
+        email = (self.config.get(CONF_EMAIL) or "").casefold()
+        login_email = (getattr(self.login, "email", "") or "").casefold()
+        if login_email == email:
+            return
+        _LOGGER.debug("Submitted email changed; dropping the selected login")
+        if self.login is not self._loaded_login:
+            await self.login.close()
+        else:
+            # The entry still uses this login until the successful reauth
+            # reloads it; keep it for cleanup after the reload.
+            self._displaced_login = self.login
+        self.login = None
+        self._loaded_login = None
+
+    async def _close_displaced_login(self) -> None:
+        """Close the loaded login replaced by a successful reauth."""
+        displaced = getattr(self, "_displaced_login", None)
+        self._displaced_login = None
+        if displaced is None or displaced is self.login:
+            return
+        try:
+            await displaced.close()
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("Unable to close the displaced login: %s", err)
+
+    async def _reload_after_reauth(self, entry: config_entries.ConfigEntry) -> bool:
+        """Reload the entry and close the login the reauth displaced.
+
+        The reload returns the result of the setup that follows the unload, so
+        a failed setup hides a successful unload. A failed unload leaves the
+        entry ``LOADED`` on Home Assistant 2025.2 and ``FAILED_UNLOAD`` on
+        newer versions; both still use the displaced login, because platforms
+        loaded before the reauth can hold it. Close it for every other outcome.
+        """
+        reloaded = await self.hass.config_entries.async_reload(entry.entry_id)
+        if reloaded or entry.state not in (
+            config_entries.ConfigEntryState.LOADED,
+            config_entries.ConfigEntryState.FAILED_UNLOAD,
+        ):
+            if not reloaded:
+                _LOGGER.debug(
+                    "Unload succeeded but the replacement setup failed; "
+                    "closing the displaced login"
+                )
+            await self._close_displaced_login()
+        return reloaded
+
+    def _reuse_login_for(self, email: str | None):
+        """Return a loaded login only when it belongs to this email and entry."""
+        if not email:
+            return None
+        reauth_entry = getattr(self, "reauth_entry", None)
+        url = None
+        if reauth_entry is not None:
+            url = reauth_entry.data.get(CONF_URL)
+        if not url:
+            url = self.config.get(CONF_URL)
+        account = get_account_or_none(self.hass, email, url)
+        if account is None:
+            return None
+        if reauth_entry is not None and account.get("config_entry") is not reauth_entry:
+            return None
+        login = account.get("login_obj")
+        if login is None:
+            return None
+        login_email = (getattr(login, "email", "") or "").casefold()
+        if login_email != email.casefold():
+            return None
+        return login
 
     def _update_ord_dict(self, old_dict: OrderedDict, new_dict: dict) -> OrderedDict:
         result: OrderedDict = OrderedDict()
@@ -122,9 +208,15 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
     def __init__(self):
         """Initialize the config flow."""
         self.login = None
+        self._reuse_loaded_login = True
+        self._loaded_login = None
+        self._displaced_login = None
         self.securitycode: Optional[str] = None
         self.automatic_steps: int = 0
         self.config = OrderedDict()
+        # Keys the user explicitly cleared, so the reauth merge does not
+        # restore the previous stored value from the entry data.
+        self.explicitly_removed: set[str] = set()
         self.proxy_schema = None
         self.data_schema = OrderedDict(
             [
@@ -133,13 +225,19 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                 (vol.Required(CONF_EMAIL), str),
                 (vol.Required(CONF_PASSWORD), str),
                 (vol.Optional(CONF_OTPSECRET), str),
+                (vol.Optional(CONF_OTPSECRET_REMOVE, default=False), bool),
                 (vol.Optional(CONF_SECURITYCODE), str),
                 (vol.Optional(CONF_PUBLIC_URL), str),
                 (vol.Optional(CONF_INCLUDE_DEVICES, default=""), str),
                 (vol.Optional(CONF_EXCLUDE_DEVICES, default=""), str),
-                (vol.Optional(CONF_SCAN_INTERVAL, default=60), int),
                 (vol.Optional(CONF_QUEUE_DELAY, default=1.5), float),
                 (vol.Optional(CONF_EXTENDED_ENTITY_DISCOVERY, default=False), bool),
+                (
+                    vol.Optional(
+                        CONF_INCLUDE_ALEXA_LISTS, default=DEFAULT_INCLUDE_ALEXA_LISTS
+                    ),
+                    bool,
+                ),
                 (vol.Optional(CONF_DEBUG, default=False), bool),
             ]
         )
@@ -157,8 +255,11 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
     async def async_step_user(self, user_input=None):
         # pylint: disable=too-many-branches
 
+        default_domain = self._get_default_amazon_domain()
+
         """Provide a proxy for login."""
         self._save_user_input_to_config(user_input=user_input)
+        await self._drop_changed_login()
         """ Internal URL for proxy authentication """
         try:
             hass_url: str = get_url(self.hass, allow_external=False)
@@ -177,7 +278,7 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
             [
                 (
                     vol.Required(
-                        CONF_URL, default=self.config.get(CONF_URL, "amazon.com")
+                        CONF_URL, default=self.config.get(CONF_URL, default_domain)
                     ),
                     str,
                 ),
@@ -196,6 +297,10 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                         CONF_OTPSECRET, default=self.config.get(CONF_OTPSECRET, "")
                     ),
                     str,
+                ),
+                (
+                    vol.Optional(CONF_OTPSECRET_REMOVE, default=False),
+                    bool,
                 ),
                 (
                     vol.Optional(
@@ -227,15 +332,6 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                 ),
                 (
                     vol.Optional(
-                        CONF_SCAN_INTERVAL,
-                        default=self.config.get(
-                            CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL
-                        ),
-                    ),
-                    int,
-                ),
-                (
-                    vol.Optional(
                         CONF_QUEUE_DELAY,
                         default=self.config.get(CONF_QUEUE_DELAY, DEFAULT_QUEUE_DELAY),
                     ),
@@ -247,6 +343,15 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                         default=self.config.get(
                             CONF_EXTENDED_ENTITY_DISCOVERY,
                             DEFAULT_EXTENDED_ENTITY_DISCOVERY,
+                        ),
+                    ),
+                    bool,
+                ),
+                (
+                    vol.Optional(
+                        CONF_INCLUDE_ALEXA_LISTS,
+                        default=self.config.get(
+                            CONF_INCLUDE_ALEXA_LISTS, DEFAULT_INCLUDE_ALEXA_LISTS
                         ),
                     ),
                     bool,
@@ -265,13 +370,19 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                 data_schema=vol.Schema(self.proxy_schema),
                 description_placeholders={"message": ""},
             )
-        if self.login is None:
-            try:
-                self.login = self.hass.data[DATA_ALEXAMEDIA]["accounts"][
-                    self.config[CONF_EMAIL]
-                ].get("login_obj")
-            except KeyError:
-                self.login = None
+        if self.login is None and self._reuse_loaded_login:
+            self.login = self._reuse_login_for(self.config.get(CONF_EMAIL))
+            if self.login is not None:
+                self._loaded_login = self.login
+        if (
+            self.login is not None
+            and self.login is not self._loaded_login
+            and CONF_OTPSECRET in self.explicitly_removed
+        ):
+            # The OTP was cleared before a flow-owned login was loaded; remove
+            # its generator too. A loaded login keeps working until the entry
+            # reloads with the updated data.
+            self.login.set_totp("")
         try:
             if not self.login or self.login.session.closed:
                 _LOGGER.debug("Creating new login")
@@ -292,8 +403,6 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                 )
             else:
                 _LOGGER.debug("Using existing login")
-                if self.config.get(CONF_EMAIL):
-                    self.login.email = self.config.get(CONF_EMAIL)
                 if self.config.get(CONF_PASSWORD):
                     self.login.password = self.config.get(CONF_PASSWORD)
                 if self.config.get(CONF_OTPSECRET):
@@ -308,7 +417,7 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                 },
             )
         hass_url: str = user_input.get(CONF_HASS_URL)
-        if hass_url is None:
+        if not hass_url:
             try:
                 hass_url = get_url(self.hass, prefer_external=True)
             except NoURLAvailableError:
@@ -320,6 +429,8 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                     data_schema=vol.Schema(self.proxy_schema),
                     description_placeholders={"message": ""},
                 )
+            # async_step_start_proxy reads the URL back from self.config.
+            self.config[CONF_HASS_URL] = hass_url
         hass_url_valid: bool = False
         hass_url_error: str = ""
         async with ClientSession() as session:
@@ -378,9 +489,16 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
             try:
                 self.proxy = AlexaProxy(
                     self.login,
-                    str(URL(self.config.get(CONF_HASS_URL)).with_path(AUTH_PROXY_PATH)),
+                    str(
+                        URL(self.config.get(CONF_HASS_URL)).with_path(
+                            f"{AUTH_PROXY_PATH}/{self.flow_id}"
+                        )
+                    ),
                 )
-                self.proxy.session_factory = lambda: httpx.AsyncClient(
+                self.proxy.session_factory = lambda: create_async_httpx_client(
+                    self.hass,
+                    verify_ssl=True,
+                    follow_redirects=False,
                     timeout=httpx.Timeout(
                         connect=30.0,
                         read=120.0,
@@ -413,13 +531,14 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                 "Proxy: No session found on proxy object. Attrs: %s",
                 dir(self.proxy),
             )
-        if not self.proxy_view:
-            self.proxy_view = AlexaMediaAuthorizationProxyView(self.proxy.all_handler)
-        else:
-            _LOGGER.debug("Found existing proxy_view")
-            self.proxy_view.handler = self.proxy.all_handler
-        self.hass.http.register_view(AlexaMediaAuthorizationCallbackView())
-        self.hass.http.register_view(self.proxy_view)
+        # Routes live for the lifetime of the HTTP server, not a config flow.
+        if AUTH_PROXY_NAME not in self.hass.data:
+            self.hass.http.register_view(AlexaMediaAuthorizationCallbackView())
+            self.hass.data[AUTH_PROXY_NAME] = AlexaMediaAuthorizationProxyView()
+            self.hass.http.register_view(self.hass.data[AUTH_PROXY_NAME])
+        self.hass.data[AUTH_PROXY_NAME].register_handler(
+            self.hass, self.flow_id, self.proxy.all_handler
+        )
         callback_url = (
             URL(self.config[CONF_HASS_URL])
             .with_path(AUTH_CALLBACK_PATH)
@@ -441,7 +560,7 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
             hide_email(self.login.email),
             self.login.url,
         )
-        self.proxy_view.reset()
+        self.hass.data[AUTH_PROXY_NAME].handlers.pop(self.flow_id, None)
         return self.async_external_step_done(next_step_id="finish_proxy")
 
     async def async_step_finish_proxy(self, user_input=None):
@@ -451,13 +570,60 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
             await self.login.finalize_login()
             self.config[CONF_EMAIL] = self.login.email
             self.config[CONF_PASSWORD] = self.login.password
+            reported_domain = self.login.reported_account_domain
+            if reported_domain and reported_domain != self.login.url:
+                return await self.async_step_domain_mismatch()
+
             return await self._test_login()
+
         return self.async_abort(reason="login_failed")
+
+    async def async_step_domain_mismatch(self, user_input=None):
+        """Handle an Amazon domain mismatch."""
+        reported_domain = self.login.reported_account_domain
+        configured_domain = self.login.url
+
+        if user_input is not None:
+            if user_input.get(CONF_USE_REPORTED_DOMAIN):
+                self.config[CONF_URL] = reported_domain
+
+                if self.login is not self._loaded_login:
+                    await self.login.close()
+                self.login = None
+                self.proxy = None
+                self._reuse_loaded_login = False
+
+                return await self.async_step_user()
+
+            return await self._test_login()
+
+        _LOGGER.warning(
+            "Configured Amazon domain %s does not match reported account domain %s",
+            configured_domain,
+            reported_domain,
+        )
+
+        return self.async_show_form(
+            step_id="domain_mismatch",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(
+                        CONF_USE_REPORTED_DOMAIN,
+                        default=True,
+                    ): bool,
+                }
+            ),
+            description_placeholders={
+                "configured_domain": configured_domain,
+                "reported_domain": reported_domain,
+            },
+        )
 
     async def async_step_user_legacy(self, user_input=None):
         """Handle legacy input for the config flow."""
         # pylint: disable=too-many-return-statements
         self._save_user_input_to_config(user_input=user_input)
+        await self._drop_changed_login()
         self.data_schema = self._update_schema_defaults()
         if not user_input:
             self.automatic_steps = 0
@@ -482,13 +648,10 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                 errors={CONF_EMAIL: "identifier_exists"},
                 description_placeholders={"message": ""},
             )
-        if self.login is None:
-            try:
-                self.login = self.hass.data[DATA_ALEXAMEDIA]["accounts"][
-                    self.config[CONF_EMAIL]
-                ].get("login_obj")
-            except KeyError:
-                self.login = None
+        if self.login is None and self._reuse_loaded_login:
+            self.login = self._reuse_login_for(self.config.get(CONF_EMAIL))
+            if self.login is not None:
+                self._loaded_login = self.login
         try:
             if not self.login or self.login.session.closed:
                 _LOGGER.debug("Creating new login")
@@ -618,21 +781,31 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
         """Handle reauth processing for the config flow."""
         self._save_user_input_to_config(user_input)
         self.config["reauth"] = True
+        self.reauth_entry = self.hass.config_entries.async_get_entry(
+            self.context["entry_id"]
+        )
+        if self.reauth_entry is not None:
+            # Reauth starts with entry.data, which may contain stale settings
+            # from before the options split. Show the effective values instead.
+            for key in CONFIG_ENTRY_OPTION_KEYS:
+                if key in self.reauth_entry.options:
+                    self.config[key] = self.reauth_entry.options[key]
         reauth_schema = self._update_schema_defaults()
         _LOGGER.debug(
             "Creating reauth form with %s",
             obfuscate(self.config),
         )
         self.automatic_steps = 0
-        if self.login is None:
-            try:
-                self.login = self.hass.data[DATA_ALEXAMEDIA]["accounts"][
-                    self.config[CONF_EMAIL]
-                ].get("login_obj")
-            except KeyError:
-                self.login = None
+        if self.login is None and self._reuse_loaded_login:
+            self.login = self._reuse_login_for(self.config.get(CONF_EMAIL))
+            if self.login is not None:
+                self._loaded_login = self.login
         seconds_since_login: int = (
-            (datetime.datetime.now() - self.login.stats["login_timestamp"]).seconds
+            int(
+                (
+                    datetime.datetime.now() - self.login.stats["login_timestamp"]
+                ).total_seconds()
+            )
             if self.login
             else 60
         )
@@ -655,7 +828,16 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
         email = login.email
         _LOGGER.debug("Testing login status: %s", login.status)
         if login.status and login.status.get("login_successful"):
-            existing_entry = await self.async_set_unique_id(f"{email} - {login.url}")
+            existing_entry = getattr(self, "reauth_entry", None)
+            _LOGGER.debug(
+                "Reauth existing entry: %s",
+                existing_entry.entry_id if existing_entry else None,
+            )
+            if existing_entry is None:
+                existing_entry = await self.async_set_unique_id(
+                    f"{email} - {login.url}"
+                )
+
             if self.config.get("reauth"):
                 self.config.pop("reauth")
             if self.config.get(CONF_SECURITYCODE):
@@ -670,41 +852,90 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                 "code_verifier": login.code_verifier,
                 "authorization_code": login.authorization_code,
             }
-            self.hass.data.setdefault(
-                DATA_ALEXAMEDIA,
-                {"accounts": {}, "config_flows": {}, "notify_service": None},
-            )
-            self.hass.data[DATA_ALEXAMEDIA].setdefault("accounts", {})
+            self.hass.data.setdefault(DATA_ALEXAMEDIA, {})
             self.hass.data[DATA_ALEXAMEDIA].setdefault("config_flows", {})
+
             if existing_entry:
+                # A loaded runtime record belongs to exactly one config entry.
+                # Refuse to attach its login to a different entry.
+                target_account = get_account_or_none(self.hass, email, login.url)
+                if target_account is not None:
+                    target_entry = target_account.get("config_entry")
+                    if (
+                        target_entry is None
+                        or target_entry.entry_id != existing_entry.entry_id
+                    ):
+                        _LOGGER.error(
+                            "Cannot reauth %s: runtime account belongs to "
+                            "another config entry",
+                            hide_email(email),
+                        )
+                        return self.async_abort(reason="already_configured")
+
+                # Every config entry, loaded or not, has to be checked for
+                # ownership of this account before the reauth can continue.
+                new_unique_id = f"{login.email} - {login.url}"
+                for other_entry in self.hass.config_entries.async_entries(DOMAIN):
+                    if other_entry.entry_id == existing_entry.entry_id:
+                        continue
+                    if other_entry.unique_id == new_unique_id:
+                        _LOGGER.error(
+                            "Cannot reauth %s: another config entry already "
+                            "owns this account",
+                            hide_email(email),
+                        )
+                        return self.async_abort(reason="already_configured")
+
+                # Authentication has succeeded, so a requested removal can now
+                # reach a login that setup borrowed from the runtime record.
+                if CONF_OTPSECRET in self.explicitly_removed:
+                    self.login.set_totp("")
+
+                runtime_data = getattr(existing_entry, "runtime_data", None)
+                if runtime_data is not None:
+                    runtime_data["config_entry"] = existing_entry
+                    runtime_data["login_obj"] = self.login
+
+                # Reconcile legacy settings and values edited during reauth in
+                # one update. Keep unrelated data/options and remove stale copies.
+                data = {**existing_entry.data, **self.config}
+                options = dict(existing_entry.options)
+                for key in self.explicitly_removed:
+                    data.pop(key, None)
+                    options.pop(key, None)
+                for key in CONFIG_ENTRY_OPTION_KEYS:
+                    if key in self.config:
+                        options[key] = self.config[key]
+                    elif key in data:
+                        options.setdefault(key, data[key])
+                    data.pop(key, None)
+
                 self.hass.config_entries.async_update_entry(
-                    existing_entry, data=self.config
+                    existing_entry,
+                    data=data,
+                    options=options,
+                    title=f"{login.email} - {login.url}",
+                    unique_id=f"{login.email} - {login.url}",
                 )
+
                 _LOGGER.debug("Reauth successful for %s", hide_email(email))
                 self.hass.bus.async_fire(
                     "alexa_media_relogin_success",
                     event_data={"email": hide_email(email), "url": login.url},
                 )
+                host = urlparse(login.url).hostname or login.url
+                notification_id = f"alexa_media_{slugify(email)}_{slugify(host)}"
                 async_dismiss_persistent_notification(
                     self.hass,
-                    notification_id=f"alexa_media_{slugify(email)}{slugify(login.url[7:])}",
+                    notification_id,
                 )
-                if not self.hass.data[DATA_ALEXAMEDIA]["accounts"].get(
-                    self.config[CONF_EMAIL]
-                ):
-                    self.hass.data[DATA_ALEXAMEDIA]["accounts"][
-                        self.config[CONF_EMAIL]
-                    ] = {}
-                self.hass.data[DATA_ALEXAMEDIA]["accounts"][self.config[CONF_EMAIL]][
-                    "login_obj"
-                ] = self.login
                 self.hass.data[DATA_ALEXAMEDIA]["config_flows"][
                     f"{email} - {login.url}"
                 ] = None
                 # Reload the integration to apply new credentials and clear error state
                 try:
                     _LOGGER.debug("Reloading integration for %s", hide_email(email))
-                    await self.hass.config_entries.async_reload(existing_entry.entry_id)
+                    await self._reload_after_reauth(existing_entry)
                 except Exception:  # noqa: BLE001
                     _LOGGER.warning(
                         "Failed to reload integration for %s; restart may be needed",
@@ -715,8 +946,18 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                 "Setting up Alexa devices with %s", dict(obfuscate(self.config))
             )
             self._abort_if_unique_id_configured(self.config)
+            options = {
+                key: self.config[key]
+                for key in CONFIG_ENTRY_OPTION_KEYS
+                if key in self.config
+            }
+            data = {
+                key: value
+                for key, value in self.config.items()
+                if key not in CONFIG_ENTRY_OPTION_KEYS
+            }
             return self.async_create_entry(
-                title=f"{login.email} - {login.url}", data=self.config
+                title=f"{login.email} - {login.url}", data=data, options=options
             )
         if login.status and login.status.get("securitycode_required"):
             _LOGGER.debug(
@@ -747,10 +988,12 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                 )
         if login.status and (login.status.get("login_failed")):
             _LOGGER.debug("Login failed: %s", login.status.get("login_failed"))
+            host = urlparse(login.url).hostname or login.url
+            notification_id = f"alexa_media_{slugify(email)}_{slugify(host)}"
             await login.close()
             async_dismiss_persistent_notification(
                 self.hass,
-                notification_id=f"alexa_media_{slugify(email)}{slugify(login.url[7:])}",
+                notification_id,
             )
             return self.async_abort(reason="login_failed")
         new_schema = self._update_schema_defaults()
@@ -799,23 +1042,36 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
             self.config[CONF_SECURITYCODE] = self.securitycode
         elif CONF_SECURITYCODE in self.config:
             self.config.pop(CONF_SECURITYCODE)
-        if user_input.get(CONF_OTPSECRET) and user_input.get(CONF_OTPSECRET).replace(
+        if user_input.get(CONF_OTPSECRET_REMOVE):
+            self.config.pop(CONF_OTPSECRET, None)
+            self.explicitly_removed.add(CONF_OTPSECRET)
+            if self.login is not None and self.login is not self._loaded_login:
+                self.login.set_totp("")
+        elif user_input.get(CONF_OTPSECRET) and user_input.get(CONF_OTPSECRET).replace(
             " ", ""
         ):
             self.config[CONF_OTPSECRET] = user_input[CONF_OTPSECRET].replace(" ", "")
-        elif user_input.get(CONF_OTPSECRET):
-            # a blank line
-            self.config.pop(CONF_OTPSECRET)
+            self.explicitly_removed.discard(CONF_OTPSECRET)
+        elif CONF_OTPSECRET in user_input:
+            # A blank line or a cleared field removes the stored secret and the
+            # in-memory generator on a reused login.
+            self.config.pop(CONF_OTPSECRET, None)
+            self.explicitly_removed.add(CONF_OTPSECRET)
+            if self.login is not None and self.login is not self._loaded_login:
+                self.login.set_totp("")
         if CONF_EMAIL in user_input:
             self.config[CONF_EMAIL] = user_input[CONF_EMAIL]
         if CONF_PASSWORD in user_input:
             self.config[CONF_PASSWORD] = user_input[CONF_PASSWORD]
         if CONF_URL in user_input:
-            self.config[CONF_URL] = user_input[CONF_URL]
+            # Remove accidental whitespace introduced by mobile keyboards/paste.
+            self.config[CONF_URL] = "".join(user_input[CONF_URL].split())
         if CONF_PUBLIC_URL in user_input:
-            if not user_input[CONF_PUBLIC_URL].endswith("/"):
-                user_input[CONF_PUBLIC_URL] = user_input[CONF_PUBLIC_URL] + "/"
-            self.config[CONF_PUBLIC_URL] = user_input[CONF_PUBLIC_URL]
+            public_url = user_input.get(CONF_PUBLIC_URL) or ""
+            if public_url and not public_url.endswith("/"):
+                public_url += "/"
+            user_input[CONF_PUBLIC_URL] = public_url
+            self.config[CONF_PUBLIC_URL] = public_url
         if CONF_SCAN_INTERVAL in user_input:
             self.config[CONF_SCAN_INTERVAL] = (
                 user_input[CONF_SCAN_INTERVAL]
@@ -846,15 +1102,18 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
             self.config[CONF_EXTENDED_ENTITY_DISCOVERY] = user_input[
                 CONF_EXTENDED_ENTITY_DISCOVERY
             ]
+        if CONF_INCLUDE_ALEXA_LISTS in user_input:
+            self.config[CONF_INCLUDE_ALEXA_LISTS] = user_input[CONF_INCLUDE_ALEXA_LISTS]
         if CONF_DEBUG in user_input:
             self.config[CONF_DEBUG] = user_input[CONF_DEBUG]
 
     def _update_schema_defaults(self) -> Any:
+        default_domain = self._get_default_amazon_domain()
         new_schema = self._update_ord_dict(
             self.data_schema,
             {
                 vol.Required(
-                    CONF_URL, default=self.config.get(CONF_URL, "amazon.com")
+                    CONF_URL, default=self.config.get(CONF_URL, default_domain)
                 ): str,
                 vol.Required(CONF_EMAIL, default=self.config.get(CONF_EMAIL, "")): str,
                 vol.Required(
@@ -867,6 +1126,7 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                 vol.Required(
                     CONF_OTPSECRET, default=self.config.get(CONF_OTPSECRET, "")
                 ): str,
+                vol.Optional(CONF_OTPSECRET_REMOVE, default=False): bool,
                 vol.Optional(
                     CONF_PUBLIC_URL,
                     default=self.config.get(CONF_PUBLIC_URL, DEFAULT_PUBLIC_URL),
@@ -880,9 +1140,6 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                     default=self.config.get(CONF_EXCLUDE_DEVICES, ""),
                 ): str,
                 vol.Optional(
-                    CONF_SCAN_INTERVAL, default=self.config.get(CONF_SCAN_INTERVAL, 60)
-                ): int,
-                vol.Optional(
                     CONF_QUEUE_DELAY, default=self.config.get(CONF_QUEUE_DELAY, 1.5)
                 ): float,
                 vol.Optional(
@@ -890,6 +1147,12 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                     default=self.config.get(
                         CONF_EXTENDED_ENTITY_DISCOVERY,
                         DEFAULT_EXTENDED_ENTITY_DISCOVERY,
+                    ),
+                ): bool,
+                vol.Optional(
+                    CONF_INCLUDE_ALEXA_LISTS,
+                    default=self.config.get(
+                        CONF_INCLUDE_ALEXA_LISTS, DEFAULT_INCLUDE_ALEXA_LISTS
                     ),
                 ): bool,
                 vol.Optional(
@@ -927,8 +1190,8 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                 (
                     vol.Optional(
                         CONF_PUBLIC_URL,
-                        default=self.config_entry.data.get(
-                            CONF_PUBLIC_URL, DEFAULT_PUBLIC_URL
+                        default=config_entry_option(
+                            self.config_entry, CONF_PUBLIC_URL, DEFAULT_PUBLIC_URL
                         ),
                     ),
                     str,
@@ -936,29 +1199,26 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                 (
                     vol.Optional(
                         CONF_INCLUDE_DEVICES,
-                        default=self.config_entry.data.get(CONF_INCLUDE_DEVICES, ""),
+                        default=config_entry_option(
+                            self.config_entry, CONF_INCLUDE_DEVICES, ""
+                        ),
                     ),
                     str,
                 ),
                 (
                     vol.Optional(
                         CONF_EXCLUDE_DEVICES,
-                        default=self.config_entry.data.get(CONF_EXCLUDE_DEVICES, ""),
+                        default=config_entry_option(
+                            self.config_entry, CONF_EXCLUDE_DEVICES, ""
+                        ),
                     ),
                     str,
                 ),
                 (
                     vol.Optional(
-                        CONF_SCAN_INTERVAL,
-                        default=self.config_entry.data.get(CONF_SCAN_INTERVAL, 120),
-                    ),
-                    int,
-                ),
-                (
-                    vol.Optional(
                         CONF_QUEUE_DELAY,
-                        default=self.config_entry.data.get(
-                            CONF_QUEUE_DELAY, DEFAULT_QUEUE_DELAY
+                        default=config_entry_option(
+                            self.config_entry, CONF_QUEUE_DELAY, DEFAULT_QUEUE_DELAY
                         ),
                     ),
                     float,
@@ -966,7 +1226,8 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                 (
                     vol.Optional(
                         CONF_EXTENDED_ENTITY_DISCOVERY,
-                        default=self.config_entry.data.get(
+                        default=config_entry_option(
+                            self.config_entry,
                             CONF_EXTENDED_ENTITY_DISCOVERY,
                             DEFAULT_EXTENDED_ENTITY_DISCOVERY,
                         ),
@@ -975,8 +1236,21 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                 ),
                 (
                     vol.Optional(
+                        CONF_INCLUDE_ALEXA_LISTS,
+                        default=config_entry_option(
+                            self.config_entry,
+                            CONF_INCLUDE_ALEXA_LISTS,
+                            DEFAULT_INCLUDE_ALEXA_LISTS,
+                        ),
+                    ),
+                    bool,
+                ),
+                (
+                    vol.Optional(
                         CONF_DEBUG,
-                        default=self.config_entry.data.get(CONF_DEBUG, DEFAULT_DEBUG),
+                        default=config_entry_option(
+                            self.config_entry, CONF_DEBUG, DEFAULT_DEBUG
+                        ),
                     ),
                     bool,
                 ),
@@ -984,39 +1258,31 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
         )
 
         if user_input is not None:
-            """Preserve these parameters"""
-            if CONF_URL in self.config_entry.data:
-                user_input[CONF_URL] = self.config_entry.data[CONF_URL]
-            if CONF_EMAIL in self.config_entry.data:
-                user_input[CONF_EMAIL] = self.config_entry.data[CONF_EMAIL]
-            if CONF_PASSWORD in self.config_entry.data:
-                user_input[CONF_PASSWORD] = self.config_entry.data[CONF_PASSWORD]
-            if CONF_SECURITYCODE in self.config_entry.data:
-                user_input[CONF_SECURITYCODE] = self.config_entry.data[
-                    CONF_SECURITYCODE
-                ]
-            if CONF_OTPSECRET in self.config_entry.data:
-                user_input[CONF_OTPSECRET] = self.config_entry.data[CONF_OTPSECRET]
-            if CONF_OAUTH in self.config_entry.data:
-                user_input[CONF_OAUTH] = self.config_entry.data[CONF_OAUTH]
-            """Ensure public_url ends with trailing slash"""
-            if CONF_PUBLIC_URL in self.config_entry.data:
-                if not user_input[CONF_PUBLIC_URL].endswith("/"):
-                    user_input[CONF_PUBLIC_URL] = user_input[CONF_PUBLIC_URL] + "/"
-            """Remove leading/trailing spaces in device strings"""
-            if CONF_INCLUDE_DEVICES in self.config_entry.data:
+            # Options belong in ConfigEntry.options. Credentials and the Amazon
+            # region stay in ConfigEntry.data and are not touched here.
+            if user_input.get(CONF_PUBLIC_URL) and not user_input[
+                CONF_PUBLIC_URL
+            ].endswith("/"):
+                user_input[CONF_PUBLIC_URL] = f"{user_input[CONF_PUBLIC_URL]}/"
+            if CONF_INCLUDE_DEVICES in user_input:
                 user_input[CONF_INCLUDE_DEVICES] = user_input[
                     CONF_INCLUDE_DEVICES
                 ].strip()
-            if CONF_EXCLUDE_DEVICES in self.config_entry.data:
+            if CONF_EXCLUDE_DEVICES in user_input:
                 user_input[CONF_EXCLUDE_DEVICES] = user_input[
                     CONF_EXCLUDE_DEVICES
                 ].strip()
 
-            self.hass.config_entries.async_update_entry(
-                self.config_entry, data=user_input, options=self.config_entry.options
-            )
-            return self.async_create_entry(title="", data={})
+            # Preserve options that are no longer shown in the form, such as a
+            # polling interval stored by an older entry.
+            current = {**self.config_entry.data, **self.config_entry.options}
+            for key in CONFIG_ENTRY_OPTION_KEYS:
+                if key not in user_input and key in current:
+                    user_input[key] = current[key]
+
+            # The options-flow manager writes the returned data to
+            # ConfigEntry.options once the flow finishes.
+            return self.async_create_entry(title="", data=user_input)
 
         return self.async_show_form(
             step_id="init",
@@ -1052,52 +1318,53 @@ class AlexaMediaAuthorizationProxyView(HomeAssistantView):
     """Handle proxy connections."""
 
     url: str = AUTH_PROXY_PATH
-    extra_urls: list[str] = [f"{AUTH_PROXY_PATH}/{{tail:.*}}"]
+    extra_urls: list[str] = [
+        f"{AUTH_PROXY_PATH}/{{config_flow_id}}",
+        f"{AUTH_PROXY_PATH}/{{config_flow_id}}/{{tail:.*}}",
+    ]
     name: str = AUTH_PROXY_NAME
     requires_auth: bool = False
-    handler: web.RequestHandler = None
-    known_ips: dict[str, datetime.datetime] = {}
-    auth_seconds: int = 300
 
-    def __init__(self, handler: web.RequestHandler):
-        """Initialize routes for view.
-
-        Args:
-            handler (web.RequestHandler): Handler to apply to all method types
-
-        """
-        AlexaMediaAuthorizationProxyView.handler = handler
+    def __init__(self):
+        """Initialize a single dispatcher for all active AMP flows."""
+        self.handlers: dict[str, web.RequestHandler] = {}
         for method in ("get", "post", "delete", "put", "patch", "head", "options"):
             setattr(self, method, self.check_auth())
 
-    @classmethod
-    def check_auth(cls):
-        """Wrap authentication into the handler."""
+    def register_handler(self, hass, flow_id: str, handler: web.RequestHandler) -> None:
+        """Refresh only this flow and discard handlers for abandoned flows."""
+        self.prune(hass)
+        self.handlers[flow_id] = handler
 
-        async def wrapped(request, **kwargs):
-            """Notify that the API is running."""
+    def prune(self, hass) -> None:
+        """Release logins whose config flows are no longer active."""
+        active = in_progress_instances(hass)
+        for flow_id in self.handlers.keys() - active:
+            del self.handlers[flow_id]
+
+    def check_auth(self):
+        """Return the per-method dispatcher."""
+
+        async def wrapped(request, config_flow_id=None, **kwargs):
             hass = request.app["hass"]
-            success = False
             if (
-                request.remote not in cls.known_ips
-                or (datetime.datetime.now() - cls.known_ips.get(request.remote)).seconds
-                > cls.auth_seconds
+                not config_flow_id
+                or request.query.get("config_flow_id", config_flow_id) != config_flow_id
             ):
+                raise Unauthorized()
+            if "callback_url" in request.query:
                 try:
-                    flow_id = request.url.query["config_flow_id"]
-                except KeyError as ex:
+                    callback_flow_id = URL(request.query["callback_url"]).query.get(
+                        "flow_id"
+                    )
+                except ValueError as ex:
                     raise Unauthorized() from ex
-                for flow in hass.config_entries.flow.async_progress():
-                    if flow["flow_id"] == flow_id:
-                        _LOGGER.debug(
-                            "Found flow_id; adding %s to known_ips for %s seconds",
-                            request.remote,
-                            cls.auth_seconds,
-                        )
-                        success = True
-                if not success:
+                if callback_flow_id != config_flow_id:
                     raise Unauthorized()
-                cls.known_ips[request.remote] = datetime.datetime.now()
+            self.prune(hass)
+            handler = self.handlers.get(config_flow_id)
+            if handler is None:
+                raise Unauthorized()
             _sensitive_keys = {
                 "authorization",
                 "cookie",
@@ -1117,7 +1384,7 @@ class AlexaMediaAuthorizationProxyView(HomeAssistantView):
                     _safe_req_headers,
                 )
             try:
-                result = await cls.handler(request, **kwargs)
+                result = await handler(request, **kwargs)
                 if _LOGGER.isEnabledFor(logging.DEBUG):
                     _safe_resp_headers = (
                         {
@@ -1164,8 +1431,3 @@ class AlexaMediaAuthorizationProxyView(HomeAssistantView):
                 )
 
         return wrapped
-
-    @classmethod
-    def reset(cls) -> None:
-        """Reset the view."""
-        cls.known_ips = {}

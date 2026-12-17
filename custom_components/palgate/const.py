@@ -6,6 +6,7 @@ PLATFORMS = ["cover", "select"]
 
 CONF_PHONE_NUMBER = "phone_number"
 CONF_TOKEN_TYPE = "token_type"
+CONF_GATE_NAME = "gate_name"
 
 CONF_ADVANCED = "advanced_options"
 CONF_SECONDS_TO_OPEN = "seconds_to_open"
@@ -14,16 +15,21 @@ CONF_SECONDS_TO_CLOSE = "seconds_to_close"
 CONF_ALLOW_INVERT_AS_STOP = "allow_invert_as_stop"
 CONF_LINK_NEW_DEVICE = "Link New Device"
 
-GATE_MODE_NORMAL      = "normal"
-GATE_MODE_HOLD_OPEN   = "hold_open"
-GATE_MODE_HOLD_CLOSED = "hold_closed"
+# The values are the option keys users store in automations, so they stay as
+# they are. "hold_open" / "hold_closed" are the administrator's relay modes
+# (NC / NO); "latched" is the latch any user with the Latch Output N
+# permission can set and release.
+GATE_MODE_NORMAL        = "normal"
+GATE_MODE_LATCHED       = "latched"
+GATE_MODE_LOCKED_OPEN   = "hold_open"
+GATE_MODE_LOCKED_CLOSED = "hold_closed"
 
 SECONDS_TO_OPEN = 25
 SECONDS_OPEN = 45
 SECONDS_TO_CLOSE = 35
 
 # Polling interval, applicable to SELECT platform only (disabled by default)
-SCAN_INTERVAL = timedelta(minutes=1)
+SELECT_SCAN_INTERVAL = timedelta(minutes=1)
 
 # API base URL
 BASE_URL = "https://api1.pal-es.com/v1/bt"
