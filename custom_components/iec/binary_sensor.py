@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 from homeassistant.components.binary_sensor import (
     BinarySensorEntityDescription,
@@ -17,7 +18,6 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .commons import get_device_info, IecEntityType
 from .const import (
-    DOMAIN,
     STATICS_DICT_NAME,
     INVOICE_DICT_NAME,
     IS_SHARED_ATTR_NAME,
@@ -27,7 +27,7 @@ from .const import (
     METER_ID_ATTR_NAME,
 )
 from .coordinator import IecApiCoordinator
-from .iec_entity import IecEntity
+from .iec_entity import IecEntity, async_add_entities_when_ready
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -36,7 +36,7 @@ _LOGGER = logging.getLogger(__name__)
 class IecBinaryEntityDescriptionMixin:
     """Mixin values for required keys."""
 
-    value_fn: Callable[dict, bool | None]
+    value_fn: Callable[[dict[Any, Any] | None], bool | None]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -52,7 +52,7 @@ BINARY_SENSORS: tuple[IecBinarySensorEntityDescription, ...] = (
         translation_key="last_iec_invoice_paid",
         value_fn=lambda data: (
             (data[INVOICE_DICT_NAME].amount_to_pay == 0)
-            if (data[INVOICE_DICT_NAME] != EMPTY_INVOICE)
+            if (data and data.get(INVOICE_DICT_NAME) != EMPTY_INVOICE)
             else None
         ),
     ),
@@ -65,8 +65,14 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up a IEC binary sensors based on a config entry."""
-    coordinator = hass.data[DOMAIN][entry.entry_id]
+    coordinator: IecApiCoordinator = entry.runtime_data
+    async_add_entities_when_ready(
+        entry, coordinator, async_add_entities, _build_binary_sensors
+    )
 
+
+def _build_binary_sensors(coordinator: IecApiCoordinator) -> list[BinarySensorEntity]:
+    """Build the binary sensor entities from the coordinator data."""
     is_multi_contract = (
         len(
             list(
@@ -97,7 +103,7 @@ async def async_setup_entry(
                 )
             )
 
-    async_add_entities(entities)
+    return entities
 
 
 class IecBinarySensorEntity(IecEntity, BinarySensorEntity):
@@ -124,13 +130,13 @@ class IecBinarySensorEntity(IecEntity, BinarySensorEntity):
         self.entity_description = entity_description
         self._attr_unique_id = f"{str(contract_id)}_{entity_description.key}"
 
-        attributes = {"contract_id": contract_id}
+        attributes: dict[str, Any] = {"contract_id": contract_id}
 
         if attributes_to_add:
             attributes.update(attributes_to_add)
 
         if is_multi_contract:
-            attributes["is_multi_contract"] = is_multi_contract
+            attributes["is_multi_contract"] = True
             self._attr_translation_placeholders = {
                 "multi_contract": f" of {contract_id}"
             }

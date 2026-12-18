@@ -8,12 +8,9 @@ from typing import TYPE_CHECKING, Any, Final
 import homeassistant.util.dt as dt_util
 from homeassistant.components.sensor import SensorEntity
 from homeassistant.components.sensor.const import SensorDeviceClass
-from homeassistant.const import STATE_OK, Platform, UnitOfTime
+from homeassistant.const import Platform, UnitOfTime
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import event as event_helper
-from homeassistant.util import slugify
-
-from custom_components.oref_alert.records_schema import RecordType
 
 from .const import (
     ATTR_ALERT,
@@ -25,8 +22,12 @@ from .const import (
     CONF_SENSORS,
     OREF_ALERT_UNIQUE_ID,
     TIME_TO_SHELTER_ID_SUFFIX,
+    AreaStatus,
+    RecordAndMetadata,
+    RecordType,
 )
 from .entity import OrefAlertCoordinatorEntity
+from .helpers import custom_sensor_unique_id, record_status
 from .metadata.area_to_migun_time import AREA_TO_MIGUN_TIME
 from .metadata.areas import AREAS
 
@@ -86,6 +87,7 @@ class TimeToShelterSensor(OrefAlertCoordinatorEntity, SensorEntity):
         """Initialize object with defaults."""
         super().__init__(config_entry)
         self._area: str = area
+        self._alert: RecordAndMetadata | None = None
         self._migun_time: int = AREA_TO_MIGUN_TIME[area]
         if not name:
             self._attr_translation_key = "default_time_to_shelter"
@@ -93,10 +95,8 @@ class TimeToShelterSensor(OrefAlertCoordinatorEntity, SensorEntity):
         else:
             self._attr_translation_key = "named_time_to_shelter"
             self._attr_translation_placeholders = {"name": name}
-            self._attr_unique_id = slugify(
-                OREF_ALERT_UNIQUE_ID
-                + f"_{name.lower().replace(' ', '_')}_"
-                + TIME_TO_SHELTER_ID_SUFFIX
+            self._attr_unique_id = custom_sensor_unique_id(
+                name, TIME_TO_SHELTER_ID_SUFFIX
             )
         self.entity_id = f"{Platform.SENSOR}.{self._attr_unique_id}"
         self._unsub_update: Callable[[], None] | None = None
@@ -125,6 +125,21 @@ class TimeToShelterSensor(OrefAlertCoordinatorEntity, SensorEntity):
             dt_util.now() + timedelta(seconds=1),
         )
 
+    def _get_alert(self) -> RecordAndMetadata | None:
+        """Get area's record."""
+        if self._alert and self.oref_value_seconds(self._alert) is not None:
+            return self._alert
+
+        if (
+            (record := self.coordinator.data.areas.get(self._area))
+            and record.record_type == RecordType.ALERT
+            and self.oref_value_seconds(record) is not None
+        ):
+            self._alert = record
+            return record
+
+        return None
+
     @property
     def native_value(self) -> int | None:
         """Return the value and schedule another update when needed."""
@@ -143,11 +158,9 @@ class TimeToShelterSensor(OrefAlertCoordinatorEntity, SensorEntity):
             f"{seconds % SECONDS_IN_A_MINUTE:02}"
         )
 
-    def oref_value_seconds(self) -> int | None:
+    def oref_value_seconds(self, alert: RecordAndMetadata | None = None) -> int | None:
         """Return the remaining seconds to shelter."""
-        if (
-            alert := self.coordinator.data.areas.get(self._area)
-        ) and alert.record_type == RecordType.ALERT:
+        if alert or (alert := self._get_alert()):
             alert_age = (dt_util.now() - alert.time).total_seconds()
             time_to_shelter = int(self._migun_time - alert_age)
             # Count till "-60" (a minute past the time to shelter).
@@ -158,10 +171,11 @@ class TimeToShelterSensor(OrefAlertCoordinatorEntity, SensorEntity):
     @property
     def extra_state_attributes(self) -> Mapping[str, Any] | None:
         """Return additional attributes."""
+        alert = self._get_alert()
         return {
             ATTR_AREA: self._area,
             ATTR_TIME_TO_SHELTER: self._migun_time,
-            ATTR_ALERT: self.coordinator.get_record(self._area, {RecordType.ALERT}),
+            ATTR_ALERT: alert.raw_dict if alert else None,
             ATTR_DISPLAY: self.oref_display_value(),
         }
 
@@ -182,29 +196,19 @@ class OrefAlertStatusSensor(OrefAlertCoordinatorEntity, SensorEntity):
         """Initialize object with defaults."""
         super().__init__(config_entry)
         self._area: str = area
-        self._attr_options = [STATE_OK, RecordType.PRE_ALERT, RecordType.ALERT]
+        self._attr_options = list(AreaStatus)
         if not name:
             self.use_device_name = True
             self._attr_unique_id = OREF_ALERT_UNIQUE_ID
         else:
             self._attr_name = name
-            self._attr_unique_id = slugify(
-                f"{OREF_ALERT_UNIQUE_ID}_{name.lower().replace(' ', '_')}"
-            )
+            self._attr_unique_id = custom_sensor_unique_id(name)
         self.entity_id = f"{Platform.SENSOR}.{self._attr_unique_id}"
 
     @property
     def native_value(self) -> str:
         """Return the state value."""
-        if (
-            record := self.coordinator.data.areas.get(self._area)
-        ) is not None and record.record_type in (
-            RecordType.PRE_ALERT,
-            RecordType.ALERT,
-        ):
-            return str(record.record_type)
-
-        return STATE_OK
+        return str(record_status(self.coordinator.data.areas.get(self._area)))
 
     @property
     def extra_state_attributes(self) -> Mapping[str, Any] | None:

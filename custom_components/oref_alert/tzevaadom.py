@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import enum
 import secrets
+from collections import deque
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final
 
@@ -28,7 +29,11 @@ from .const import (
     RecordAndMetadata,
     RecordSource,
 )
-from .metadata import TZEVAADOM_SPELLING_FIX
+from .metadata import (
+    TZEVAADOM_ORIGIN,
+    TZEVAADOM_SPELLING_FIX,
+    TZEVAADOM_WS_URL,
+)
 from .metadata.areas import AREAS
 from .metadata.tzevaadom_id_to_area import (
     TZEVAADOM_ID_TO_AREA,
@@ -40,8 +45,6 @@ if TYPE_CHECKING:
 
     from . import OrefAlertConfigEntry
 
-WS_URL: Final = "wss://ws.tzevaadom.co.il/socket?platform=WEB"
-ORIGIN_HEADER: Final = "https://www.tzevaadom.co.il"
 WS_HEARTBEAT: Final = 45
 
 THREAT_TITLES = {
@@ -81,7 +84,7 @@ class TzevaAdomNotifications:
         """Initialize TzevaAdomNotifications."""
         self._hass = hass
         self._config_entry = config_entry
-        self.alerts: TTLDeque[RecordAndMetadata] = TTLDeque()
+        self.alerts: deque[RecordAndMetadata] = deque()
         self._ids: TTLDeque[str] = TTLDeque()
         self._http_client = async_get_clientsession(hass)
         self._ws: ClientWebSocketResponse | None = None
@@ -98,6 +101,7 @@ class TzevaAdomNotifications:
         await self._close()
         if self._task:
             await self._task
+            self._task = None
 
     async def _close(self) -> None:
         """Close WS."""
@@ -111,11 +115,11 @@ class TzevaAdomNotifications:
         while True:
             try:
                 async with self._http_client.ws_connect(
-                    WS_URL,
-                    origin=ORIGIN_HEADER,
+                    TZEVAADOM_WS_URL,
+                    origin=TZEVAADOM_ORIGIN,
                     heartbeat=WS_HEARTBEAT,
                 ) as self._ws:
-                    while True:
+                    while not self._stop.is_set():
                         message = await self._ws.receive()
                         match message.type:
                             case aiohttp.WSMsgType.TEXT:
@@ -137,6 +141,8 @@ class TzevaAdomNotifications:
                                     WSMsgType(message.type).name,
                                 )
 
+            except asyncio.CancelledError:
+                break
             except:  # noqa: E722
                 LOGGER.exception("Error in WS listener")
             if self._stop.is_set():
@@ -231,8 +237,8 @@ class TzevaAdomNotifications:
                         "Unknown area '%s' in Tzeva Adom alert, skipping.", name
                     )
                     continue
-                self.alerts.add(
-                    self._config_entry.runtime_data.classifier.add_metadata(
+                self.alerts.append(
+                    self._config_entry.runtime_data.coordinator.add_metadata(
                         Record(
                             alertDate=fields[DATE_FIELD],
                             title=fields[TITLE_FIELD],
