@@ -638,92 +638,152 @@
   mode: single
 - id: '1772535520807'
   alias: 'Oref: Alert Ended Notification'
-  description: 'Notify when the alert ends only if the flow was either: alert -> ok
-    or alert -> pre_alert -> ok'
+  description: Clear the active flag on OK. Notify only after a non-synthetic end
+    record and 10 seconds of stable OK.
   triggers:
   - trigger: state
     entity_id: sensor.oref_alert
+    from:
+    - alert
+    - pre_alert
     to: ok
   conditions:
   - condition: state
     entity_id: input_boolean.oref_alert_was_active
     state: 'on'
   actions:
+  - condition: template
+    value_template: "{{ trigger is defined and trigger.to_state is defined and is_state('sensor.oref_alert',
+      'ok')\n   and states.sensor.oref_alert.last_changed == trigger.to_state.last_changed
+      }}"
+  - action: input_boolean.turn_off
+    target:
+      entity_id: input_boolean.oref_alert_was_active
+  - condition: template
+    value_template: "{% set r = trigger.to_state.attributes.get('record') %} {{ r
+      is mapping and r.get('category') | int(0) == 13\n   and r.get('channel') in
+      ['mobile', 'website', 'website-history', 'tzevaadom'] }}"
+  - delay: 00:00:10
+  - condition: template
+    value_template: "{{ is_state('sensor.oref_alert', 'ok')\n   and states.sensor.oref_alert.last_changed
+      == trigger.to_state.last_changed\n   and state_attr('sensor.oref_alert', 'record')
+      == trigger.to_state.attributes.get('record') }}"
   - action: notify.mobile_app_shachars_iphone
+    continue_on_error: true
     data:
-      title: Red alert end
-      message: It is safe to get out of the shelter.
+      title: Oref event update
+      message: Event end message received. Check Home Front Command instructions.
   - if:
     - condition: time
       before: '19:30:00'
     - condition: sun
       after: sunrise
     then:
+    - condition: template
+      value_template: "{{ is_state('sensor.oref_alert', 'ok')\n   and states.sensor.oref_alert.last_changed
+        == trigger.to_state.last_changed\n   and state_attr('sensor.oref_alert', 'record')
+        == trigger.to_state.attributes.get('record') }}"
     - variables:
         current_vol: '{{ state_attr(''media_player.bedroom_echo_spot'', ''volume_level'')
-          | default(0.5, true) }}'
+          | float(0.5) }}'
     - action: media_player.volume_set
+      continue_on_error: true
       target:
         entity_id: media_player.bedroom_echo_spot
       data:
         volume_level: 0.1
-    - action: notify.alexa_media
-      data:
-        target: media_player.bedroom_echo_spot
+    - if:
+      - condition: template
+        value_template: "{{ is_state('sensor.oref_alert', 'ok')\n   and states.sensor.oref_alert.last_changed
+          == trigger.to_state.last_changed\n   and state_attr('sensor.oref_alert',
+          'record') == trigger.to_state.attributes.get('record') }}"
+      then:
+      - action: notify.alexa_media
+        continue_on_error: true
         data:
-          type: tts
-        message: The alert has ended. You may leave the protected area.
-    - delay: 00:00:06
+          target: media_player.bedroom_echo_spot
+          data:
+            type: tts
+          message: Event end message received. Check Home Front Command instructions.
+      - delay: 00:00:06
+    - condition: template
+      value_template: '{{ state_attr(''media_player.bedroom_echo_spot'', ''volume_level'')
+        | float(-1) | round(2) == 0.1 }}'
     - action: media_player.volume_set
       target:
         entity_id: media_player.bedroom_echo_spot
       data:
         volume_level: '{{ current_vol }}'
-  - action: input_boolean.turn_off
-    target:
-      entity_id: input_boolean.oref_alert_was_active
-  mode: single
+  mode: parallel
+  max: 4
 - id: '1772606072371'
-  alias: 'Oref alert: Intercepted notification'
-  description: 'Announce threat intercepted on Alexa + Shachar’s iPhone only if the
-    previous state was Pre Alert and now its Ok (restore previous Alexa volume afterwards).
-
-    '
+  alias: 'Oref: Pre-Alert Ended Notification'
+  description: Notify only after a non-synthetic end record and 10 seconds of stable
+    OK, without a prior full alert.
   triggers:
   - trigger: state
-    entity_id:
-    - sensor.oref_alert
-    from:
-    - pre_alert
-    to:
-    - ok
-  conditions: []
+    entity_id: sensor.oref_alert
+    from: pre_alert
+    to: ok
+  conditions:
+  - condition: state
+    entity_id: input_boolean.oref_alert_was_active
+    state: 'off'
+  - condition: template
+    value_template: '{{ states.input_boolean.oref_alert_was_active.last_changed <=
+      trigger.to_state.last_changed }}'
   actions:
-  - variables:
-      current_vol: "{{ state_attr('media_player.kitchen_s_echo', 'volume_level')\n
-        \  | default(0.5, true) }}"
+  - condition: template
+    value_template: "{% set r = trigger.to_state.attributes.get('record') %} {{ r
+      is mapping and r.get('category') | int(0) == 13\n   and r.get('channel') in
+      ['mobile', 'website', 'website-history', 'tzevaadom'] }}"
+  - delay: 00:00:10
+  - condition: template
+    value_template: "{{ is_state('sensor.oref_alert', 'ok')\n   and states.sensor.oref_alert.last_changed
+      == trigger.to_state.last_changed\n   and state_attr('sensor.oref_alert', 'record')
+      == trigger.to_state.attributes.get('record') }}"
   - action: notify.mobile_app_shachars_iphone
+    continue_on_error: true
     data:
-      title: Red alert canceled
-      message: Threat intercepted
+      title: Oref event update
+      message: Event end message received. Check Home Front Command instructions.
+  - condition: template
+    value_template: "{{ is_state('sensor.oref_alert', 'ok')\n   and states.sensor.oref_alert.last_changed
+      == trigger.to_state.last_changed\n   and state_attr('sensor.oref_alert', 'record')
+      == trigger.to_state.attributes.get('record') }}"
+  - variables:
+      current_vol: '{{ state_attr(''media_player.kitchen_s_echo'', ''volume_level'')
+        | float(0.5) }}'
   - action: media_player.volume_set
+    continue_on_error: true
     target:
       entity_id: media_player.kitchen_s_echo
     data:
       volume_level: 0.4
-  - action: notify.alexa_media
-    data:
-      target: media_player.kitchen_s_echo
+  - if:
+    - condition: template
+      value_template: "{{ is_state('sensor.oref_alert', 'ok')\n   and states.sensor.oref_alert.last_changed
+        == trigger.to_state.last_changed\n   and state_attr('sensor.oref_alert', 'record')
+        == trigger.to_state.attributes.get('record') }}"
+    then:
+    - action: notify.alexa_media
+      continue_on_error: true
       data:
-        type: tts
-      message: 'The red alert has been canceled. The threat was intercepted. '
-  - delay: 00:00:06
+        target: media_player.kitchen_s_echo
+        data:
+          type: tts
+        message: Event end message received. Check Home Front Command instructions.
+    - delay: 00:00:06
+  - condition: template
+    value_template: '{{ state_attr(''media_player.kitchen_s_echo'', ''volume_level'')
+      | float(-1) | round(2) == 0.4 }}'
   - action: media_player.volume_set
     target:
       entity_id: media_player.kitchen_s_echo
     data:
       volume_level: '{{ current_vol }}'
-  mode: single
+  mode: parallel
+  max: 4
 - id: '1773147979600'
   alias: 'Oref: Track Alert Active'
   description: Turn on flag when Oref enters alert state
