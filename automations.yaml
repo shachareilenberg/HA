@@ -746,7 +746,7 @@
     continue_on_error: true
     data:
       title: Oref event update
-      message: Event end message received. Check Home Front Command instructions.
+      message: Event end message received.
   - condition: template
     value_template: "{{ is_state('sensor.oref_alert', 'ok')\n   and states.sensor.oref_alert.last_changed
       == trigger.to_state.last_changed\n   and state_attr('sensor.oref_alert', 'record')
@@ -772,7 +772,7 @@
         target: media_player.kitchen_s_echo
         data:
           type: tts
-        message: Event end message received. Check Home Front Command instructions.
+        message: Event end message received.
     - delay: 00:00:06
   - condition: template
     value_template: '{{ state_attr(''media_player.kitchen_s_echo'', ''volume_level'')
